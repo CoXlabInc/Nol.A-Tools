@@ -109,7 +109,7 @@ To use ST-Link as a flashing tool, setting ```stm32cube``` path variable is requ
 
 For macOS, and Linux users,
 ```
-nola path=stlink:{Absolute path to STM32_Programmer_CLI}
+nola path=stm32cube:/Applications/STMicroelectronics/STM32Cube/STM32CubeProgrammer/STM32CubeProgrammer.app/Contents/Resources/bin/STM32_Programmer_CLI
 ```
 
 For Windows WSL2 users, the ```STM32_Programmer_CLI.exe``` in the Windows region must be used.
