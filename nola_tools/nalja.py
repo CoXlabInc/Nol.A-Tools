@@ -1,374 +1,293 @@
-from pbr.version import VersionInfo
 import argparse
-from urllib.parse import urlparse
-import sys
-import pyiotown.get
-import pyiotown.post
-import paho.mqtt.client as mqtt
-import ssl
-import json
-import threading
-import aiohttp
-import asyncio
-import random
 import base64
 import hashlib
+import json
 import os
+import random
+import re
+import sys
 import time
-import datetime
+from datetime import datetime, timedelta, timezone
+from urllib.parse import unquote, urlparse
+from uuid import UUID, uuid4
 
+import paho.mqtt.client as mqtt
+
+from . import __version__
+
+
+FPORT = 67
 MESSAGE_TYPE_SEND = 0
 MESSAGE_TYPE_MD5 = 1
 MESSAGE_TYPE_FWUPDATE = 2
 MESSAGE_TYPE_DELETE = 3
-MESSAGE_TYPE_COPY = 4
 
 RESULT_OK = 0
-RESULT_ERROR_INVALID_SESSION_ID = 1
 RESULT_ERROR_DUPLICATE_MESSAGE = 2
-RESULT_ERROR_INVALID_FORMAT = 3
-RESULT_ERROR_FAIL = 255
 
-state = {
-}
+MAX_RETRIES = 3
 
-def on_connect(client, userdata, flags, reason_code, properties):
-  if reason_code.is_failure:
-    print(f"Bad connection (reason: {reason_code.getName()})", file=sys.stderr)
-    sys.exit(3)
-  else:
-    print(f"Connect OK! Subscribe Start")
 
-def percentage(key):
-  total_size = os.fstat(state[key]['image'].fileno()).st_size
-  current_pos = state[key]['image'].tell()
-  return current_pos / total_size * 100
+class UpdateError(RuntimeError):
+    def __init__(self, message, exit_code=6):
+        super().__init__(message)
+        self.exit_code = exit_code
 
-def TAG(key):
-  return f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {key} {percentage(key):.2f}%"
 
-async def periodic_check_downlink_status(key):
-  group, device = key.split(':')
-  my_fcnt = state[key]['f_cnt']
-  my_seq = state[key]['seq']
-  
-  while my_fcnt == state[key]['f_cnt'] and my_seq == state[key]['seq']:
-    try:
-      success, response = await pyiotown.get.async_command(http_url,
-                                                           state[key]['token'],
-                                                           device,
-                                                           group_id=group,
-                                                           verify=False)
-    except Exception as e:
-      print(e)
-      continue
-    sent = True
-    for c in response['command']:
-      if c.get('fCnt') == my_fcnt:
-        sent = False
-        break
-    print(f"[{TAG(key)}] downlink status for fCnt '{my_fcnt}', seq '{my_seq}': {response} => {'sent' if sent else 'not sent'}")
-    if sent:
-      break
-    else:
-      await asyncio.sleep(1)
-      continue
+class FirmwareUpdate:
+    def __init__(self, client, application_id, device, image, args):
+        self.client = client
+        self.device = device
+        self.image = image
+        self.image_size = os.fstat(image.fileno()).st_size
+        self.region = args.region
+        self.chunk_size = args.chunksize
+        self.offset = args.offset
+        self.timeout = args.timeout
+        self.sequence = random.randrange(256)
 
-  print(f"[{TAG(key)}] wait for ack...")
-    
-  while state[key]['f_cnt'] == my_fcnt:
-    await asyncio.sleep(0.1)
+        topic = f"application/{application_id}/device/{device}"
+        self.command_topic = f"{topic}/command/down"
+        self.event_topics = {
+            f"{topic}/event/up": self.on_uplink,
+            f"{topic}/event/ack": self.on_ack,
+            f"{topic}/event/log": self.on_log,
+        }
+        self.subscription_id = None
+        self.request = None
+        self.queue_item_id = None
+        self.retries = 0
+        self.acknowledged = False
+        self.complete = False
+        self.deadline = time.monotonic() + self.timeout
 
-  if state[key]['f_cnt'] == 'no ack':
-    post_command(group, device, state[key]['last_message'])
-    print(f"[{TAG(key)}] no ack received - re-send the last message")
-  elif state[key]['f_cnt'] == 'ack':
-    if state[key]['last_message'][0] == MESSAGE_TYPE_FWUPDATE:
-      return # no need to wait for the answer.
-    print(f"[{TAG(key)}] ack received - wait for the answer")
-  elif state[key] != my_fcnt:
-    print(f"[{TAG(key)}] cancel FCnt {my_fcnt}")
-    return
+    def on_connect(self, client, userdata, flags, reason_code, properties):
+        if reason_code.is_failure:
+            raise UpdateError(f"MQTT connection refused: {reason_code}", 3)
+        result, self.subscription_id = client.subscribe(
+            [(topic, 1) for topic in self.event_topics]
+        )
+        if result != mqtt.MQTT_ERR_SUCCESS:
+            raise UpdateError(f"Cannot subscribe to ChirpStack events: {mqtt.error_string(result)}", 3)
 
-  time_start = time.time()
-  time_now = time.time()
-  while time_now < time_start + 10:
-    if state[key]['seq'] == my_seq:
-      await asyncio.sleep(0.1)
-      time_now = time.time()
-    else:
-      print(f"[{TAG(key)}] got answer '{my_seq}'")
-      return
-
-  print(f"[{TAG(key)}] answer wait timeout - re-send the last message '{state[key]['seq']}'")
-  post_command(group, device, state[key]['last_message'])
-
-def on_command_posted(future):
-  if future.exception() is None:
-    for key in state.keys():
-      if state[key]['future'] == future:
-        result = future.result()
-        print(f"[{TAG(key)}] posting command result:", result)
-        state[key]['future'] = None
-        message = result[1]
-        print(message)
-        if result[0] == False or message.get('fCnt') is None:
-          print(f"[{TAG(key)}] command API fail, offset:{state[key]['image'].tell()}")
-          
-          group, device = key.split(':')
-          post_command(group, device, state[key]['last_message'])
-          return
-        
-        state[key]['f_cnt'] = message['fCnt']
-        asyncio.run_coroutine_threadsafe(periodic_check_downlink_status(key), event_loop)
-        return
-  else:
-    print(f"Future({future}) exception:", future.exception())
-
-def post_command(group, device, message):
-  key = f"{group}:{device}"
-  state[key]['last_message'] = bytearray(message)
-  state[key]['f_cnt'] = None
-  future = asyncio.run_coroutine_threadsafe(pyiotown.post.async_command(http_url,
-                                                                        state[key]['token'],
-                                                                        device,
-                                                                        bytes(message),
-                                                                        {
-                                                                          'f_port': 67,
-                                                                          'confirmed': True
-                                                                        },
-                                                                        group_id=group,
-                                                                        verify=False), event_loop)
-  state[key]['future'] = future
-  future.add_done_callback(on_command_posted)
-  return future
-  
-def request_md5_request(group, device):
-  key = f"{group}:{device}"
-  request = bytes([MESSAGE_TYPE_MD5, state[key]['seq'], state[key]['session']])
-  future = post_command(group, device, request)
-  print(f"[{TAG(key)}] Try to request MD5 (future:{future})")
-  
-def request_send_data(group, device, size=50):
-  key = f"{group}:{device}"
-  request = bytearray([MESSAGE_TYPE_SEND, state[key]['seq'], state[key]['session']])
-  offset = state[key]['image'].tell()
-  request += offset.to_bytes(3, byteorder='little', signed=False)
-  data = state[key]['image'].read(size)
-
-  if len(data) > 0:
-    request += data
-    future = post_command(group, device, request)
-    print(f"[{TAG(key)}] Try to send {size} bytes from offset {offset} (future:{future})")
-  else:
-    print(f"[{TAG(key)}] EOF")
-    request_md5_request(group, device)
-
-def request_firmware_update(group, device):
-  key = f"{group}:{device}"
-  request = bytes([MESSAGE_TYPE_FWUPDATE, state[key]['seq'], state[key]['session']])
-  state[key]['last_message'] = bytearray(request)
-  future = post_command(group, device, request)
-  print(f"[{TAG(key)}] Try to request firmware update (future:{future})")
-
-def request_delete_data(group, device):
-  key = f"{group}:{device}"
-  request = bytes([MESSAGE_TYPE_DELETE, state[key]['seq'], state[key]['session']])
-  state[key]['last_message'] = bytearray(request)
-  future = post_command(group, device, request)
-  print(f"[{TAG(key)}] Try to request delete (future:{future})")
-
-def on_message(client, userdata, message):
-  try:
-    m = json.loads(message.payload.decode('utf-8'))
-  except Exception as e:
-    print(e, file=sys.stderr)
-    return
-
-  topic_blocks = message.topic.split('/')
-  
-  group_id = topic_blocks[2]
-  device = topic_blocks[4]
-  key = f"{group_id}:{device}"
-  if state.get(key) is None:
-    return
-
-  message_type = topic_blocks[5]
-
-  # print(message.topic, m)
-  if message_type == 'boot':
-    print(message.topic, m)
-  elif message_type == 'ack':
-    # print(message.topic, m)
-    if state[key]['f_cnt'] == m['fCnt']:
-      state[key]['f_cnt'] = None
-      if m['errorMsg'] == '':
-        state[key]['f_cnt'] = 'ack'
-        if state[key]['last_message'][0] == MESSAGE_TYPE_FWUPDATE:
-          print(f"[{TAG(key)}] Firmware update request is sent. Check the device.")
-          sys.exit(0)
-      else:
-        if m['errorMsg'] == 'Oversized Payload':
-          dec_size = 1
-          state[key]['chunk_size'] -= dec_size
-          print(f"[{TAG(key)}] Over sized payload -> Decreased chunk_size to {state[key]['chunk_size']}")
-          if state[key]['chunk_size'] <= 0:
-            sys.exit(5)
-
-          state[key]['image'].seek(-dec_size, os.SEEK_CUR)
-          state[key]['seq'] = (state[key]['seq'] + 1) & 0xFF
-          message_with_new_seq = bytearray(state[key]['last_message'])
-          message_with_new_seq[1] = state[key]['seq']
-          post_command(group_id, device, message_with_new_seq[:-dec_size])
-        elif m['errorMsg'] == 'No ACK':
-          state[key]['f_cnt'] = 'no ack'
+    def on_subscribe(self, client, userdata, mid, reason_codes, properties):
+        if mid != self.subscription_id:
+            return
+        if len(reason_codes) != len(self.event_topics) or any(code.is_failure for code in reason_codes):
+            raise UpdateError("MQTT broker refused a ChirpStack event subscription.", 3)
+        self.subscription_id = None
+        if self.offset:
+            self.image.seek(self.offset)
+            self.send_next_chunk()
         else:
-          print(f"[{TAG(key)}] unhandled error: {m['errorMsg']}")
-          sys.exit(6)
-  elif message_type == 'data':
-    if m.get('data') is not None and m['data'].get('fPort') == 67:
-      # print(message.topic, m)
-      try:
-        raw = base64.b64decode(m['data']['raw'])
-      except Exception as e:
-        print(e)
-        print(f"Invalid or no raw data:\n\t{m}\n\t{m['data'].get('raw')}")
-        return
+            self.send(MESSAGE_TYPE_DELETE)
 
-      print(f"[{TAG(key)}] Answer {raw.hex()}")
-      if len(raw) < 4:
-        return
-      answer_type = raw[0]
-      answer_seq = raw[1]
-      answer_session = raw[2]
-      answer_result = raw[3]
+    def on_message(self, client, userdata, message):
+        handler = self.event_topics.get(message.topic)
+        if self.complete or self.request is None or message.retain or handler is None:
+            return
+        try:
+            event = json.loads(message.payload)
+        except ValueError:
+            return
+        if isinstance(event, dict):
+            handler(event)
 
-      if answer_seq != state[key]['seq']:
-        print(f"[{TAG(key)}] not my seq (expected {state[key]['seq']} but {answer_seq})")
-        return
+    def publish(self):
+        self.queue_item_id = str(uuid4())
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=self.timeout)
+        command = {
+            "id": self.queue_item_id,
+            "devEui": self.device,
+            "confirmed": True,
+            "fPort": FPORT,
+            "data": base64.b64encode(self.request).decode("ascii"),
+            "expiresAt": expires_at.isoformat().replace("+00:00", "Z"),
+        }
+        result = self.client.publish(self.command_topic, json.dumps(command), qos=1)
+        if result.rc != mqtt.MQTT_ERR_SUCCESS:
+            raise UpdateError(f"Cannot publish downlink: {mqtt.error_string(result.rc)}", 3)
+        self.acknowledged = False
+        self.deadline = time.monotonic() + self.timeout
 
-      state[key]['seq'] = (state[key]['seq'] + 1) & 0xFF
+    def send(self, command, payload=b""):
+        self.request = bytes((command, self.sequence, self.region)) + payload
+        self.retries = 0
+        self.publish()
 
-      if answer_type == MESSAGE_TYPE_SEND:
-        if answer_result in [ RESULT_OK, RESULT_ERROR_DUPLICATE_MESSAGE ]:
-          total_size = os.fstat(state[key]['image'].fileno()).st_size
-          current_pos = state[key]['image'].tell()
-          print(f"[{TAG(key)}] send data success. ({current_pos}/{total_size})")
-          request_send_data(group_id, device, state[key]['chunk_size'])
+    def retry(self, reason):
+        if self.retries >= MAX_RETRIES:
+            raise UpdateError(f"{reason} (retry limit reached).")
+        self.retries += 1
+        print(f"{reason} Retrying ({self.retries}/{MAX_RETRIES}).")
+        self.publish()
+
+    def check_timeout(self):
+        if time.monotonic() < self.deadline:
+            return
+        if self.request is None:
+            raise UpdateError("Timed out waiting for MQTT subscriptions.", 3)
+        if self.acknowledged:
+            self.retry("Timed out waiting for the device's FUOTA response.")
         else:
-          print(f"[{TAG(key)}] send data fail returned: {answer_result}, offset:{state[key]['image'].tell()}")
-          message_with_new_seq = bytearray(state[key]['last_message'])
-          message_with_new_seq[1] = state[key]['seq']
-          post_command(group_id, device, message_with_new_seq)
+            raise UpdateError(f"Timed out waiting for downlink {self.queue_item_id}.")
 
-      elif answer_type == MESSAGE_TYPE_DELETE:
-        if answer_result == RESULT_OK:
-          request_send_data(group_id, device, state[key]['chunk_size'])
+    def send_next_chunk(self):
+        offset = self.image.tell()
+        data = self.image.read(min(self.chunk_size, self.image_size - offset))
+        if data:
+            print(f"Sending {len(data)} bytes from offset {offset}/{self.image_size}.")
+            self.send(MESSAGE_TYPE_SEND, offset.to_bytes(3, "little") + data)
         else:
-          print(f"[{TAG(key)}] delete fail returned: {answer_result}, offset:{state[key]['image'].tell()}")
-          sys.exit(2)
+            self.send(MESSAGE_TYPE_MD5)
 
-      elif answer_type == MESSAGE_TYPE_MD5:
-        if answer_result == RESULT_OK:
-          if len(raw) != 20:
-            print(f"[{TAG(key)}] MD5 response must be 20 byte but {len(raw)}")
-          else:
-            md5_response = raw[4:]
-
-            state[key]['image'].seek(0)
-            md5 = hashlib.md5()
-            for chunk in iter(lambda: state[key]['image'].read(2048), b''):
-              md5.update(chunk)
-            md5_expected = md5.digest()
-            if md5_response == md5_expected:
-              print(f"[{TAG(key)}] MD5 matched: {md5_expected.hex()}")
-              request_firmware_update(group_id, device)
+    def on_ack(self, event):
+        if event.get("queueItemId") != self.queue_item_id or self.acknowledged:
+            return
+        if event.get("acknowledged") is False:
+            self.retry("Device did not acknowledge the downlink.")
+        elif event.get("acknowledged") is True:
+            if self.request[0] == MESSAGE_TYPE_FWUPDATE:
+                print("Device acknowledged the firmware update request.")
+                self.complete = True
             else:
-              print(f"[{TAG(key)}] MD5 {md5_expected.hex()} expected but {md5_response.hex()}")
-        else:
-          print(f"[{TAG(key)}] MD5 fail returned: {answer_result}")
-      elif answer_type == MESSAGE_TYPE_FWUPDATE:
-        print(f"[{TAG(key)}] firmware update response: {answer_result}")
-        state[key]['seq'] = -1
-        sys.exit(0)
+                self.acknowledged = True
+                self.deadline = time.monotonic() + self.timeout
+
+    def on_log(self, event):
+        context = event.get("context")
+        if not isinstance(context, dict) or context.get("queue_item_id") != self.queue_item_id:
+            return
+        if event.get("code") == "EXPIRED":
+            raise UpdateError(f"Downlink {self.queue_item_id} expired.")
+        if event.get("code") != "DOWNLINK_PAYLOAD_SIZE":
+            return
+        if self.request[0] != MESSAGE_TYPE_SEND:
+            raise UpdateError("The FUOTA command exceeds the downlink payload limit.", 5)
+        try:
+            max_payload_size = int(context["max_payload_size"])
+        except (KeyError, TypeError, ValueError):
+            max_payload_size = len(self.request) - 1
+        header_size = 6
+        self.chunk_size = min(max_payload_size, len(self.request) - 1) - header_size
+        if self.chunk_size <= 0:
+            raise UpdateError("The downlink payload limit is too small for a firmware chunk.", 5)
+        print(f"Reducing firmware chunk size to {self.chunk_size} bytes.")
+        self.image.seek(int.from_bytes(self.request[3:header_size], "little"))
+        self.send_next_chunk()
+
+    def on_uplink(self, event):
+        if event.get("fPort") != FPORT or not isinstance(event.get("data"), str):
+            return
+        try:
+            raw = base64.b64decode(event["data"], validate=True)
+        except ValueError:
+            return
+        if len(raw) < 4 or raw[:3] != self.request[:3]:
+            return
+        command, _, _, result = raw[:4]
+        if command == MESSAGE_TYPE_MD5 and result == RESULT_OK and len(raw) != 20:
+            return
+
+        self.sequence = (self.sequence + 1) & 0xFF
+        if command == MESSAGE_TYPE_SEND:
+            if result in (RESULT_OK, RESULT_ERROR_DUPLICATE_MESSAGE):
+                self.send_next_chunk()
+            else:
+                self.request = bytes((command, self.sequence, self.region)) + self.request[3:]
+                self.retry(f"Device could not write the firmware chunk (result {result}).")
+        elif command == MESSAGE_TYPE_DELETE:
+            if result != RESULT_OK:
+                raise UpdateError(f"Device could not delete the existing firmware (result {result}).", 2)
+            self.send_next_chunk()
+        elif command == MESSAGE_TYPE_MD5:
+            if result != RESULT_OK:
+                raise UpdateError(f"Device could not compute the firmware MD5 (result {result}).")
+            self.image.seek(0)
+            digest = hashlib.md5()
+            for chunk in iter(lambda: self.image.read(8192), b""):
+                digest.update(chunk)
+            expected = digest.digest()
+            if expected != raw[4:]:
+                raise UpdateError(f"Firmware MD5 mismatch: expected {expected.hex()}, received {raw[4:].hex()}.")
+            print(f"Firmware MD5 matched: {expected.hex()}.")
+            self.send(MESSAGE_TYPE_FWUPDATE)
+        elif command == MESSAGE_TYPE_FWUPDATE:
+            if result != RESULT_OK:
+                raise UpdateError(f"Device rejected the firmware update (result {result}).")
+            print("Device accepted the firmware update request.")
+            self.complete = True
+
 
 def main():
-  parser = argparse.ArgumentParser(description=f"Nalja Firmware Update Over The Air (FUOTA) tool for devices in IOTOWN {VersionInfo('nola_tools').release_string()}")
-  parser.add_argument('iotown', help='An IOTOWN MQTT URL to connect (e.g., mqtts://{username}:{token}@town.coxlab.kr)')
-  parser.add_argument('group', help='A group ID you belong to')
-  parser.add_argument('device', help='A device ID to update its firmware')
-  parser.add_argument('image', type=argparse.FileType('rb'), nargs=1, help='A image file to flash (e.g., output.bin, ./build/test.bin, C:\Temp\hello.bin)', metavar='file')
-  parser.add_argument('--region', help='A device-specific region name where the file is flashed on (e.g., main, bootloader, model, 0, 1, 2, ...)', metavar='region')
-  parser.add_argument('--chunksize', help='The initial chunk size')
-  parser.add_argument('--offset', help='The offset of the image. If it is set, the FUOTA will begin transmitting the image with the offset without initial remove.')
-  args = parser.parse_args()
-  
-  url_parsed = urlparse(args.iotown)
+    parser = argparse.ArgumentParser(
+        description=f"Nalja firmware update tool for ChirpStack 4.14+ MQTT (Nol.A {__version__})"
+    )
+    parser.add_argument("broker", help="MQTT URL, e.g. mqtts://user:password@broker.example")
+    parser.add_argument("application", help="ChirpStack application UUID")
+    parser.add_argument("device", help="Device DevEUI as 16 hexadecimal digits")
+    parser.add_argument("image", help="Firmware binary file")
+    parser.add_argument("--region", type=int, default=0, help="Firmware slot number (default: 0)")
+    parser.add_argument("--chunksize", type=int, default=240, help="Initial firmware chunk size (default: 240)")
+    parser.add_argument("--offset", type=int, default=0, help="Resume from this byte offset without deleting firmware")
+    parser.add_argument("--timeout", type=int, default=300, help="Wait and queue expiration in seconds (default: 300)")
+    parser.add_argument("--cafile", help="CA certificate file for a private MQTT TLS broker")
+    args = parser.parse_args()
 
-  token = url_parsed.password
-  if token is None:
-    print("No token found in the URL", file=sys.stderr)
-    return 1
+    try:
+        broker = urlparse(args.broker)
+        port = broker.port
+        application_id = str(UUID(args.application))
+    except ValueError as exc:
+        parser.error(str(exc))
+    if broker.scheme not in ("mqtt", "mqtts") or not broker.hostname:
+        parser.error("broker must be an mqtt:// or mqtts:// URL")
+    if args.cafile and broker.scheme != "mqtts":
+        parser.error("--cafile requires mqtts://")
+    if not re.fullmatch(r"[0-9a-fA-F]{16}", args.device):
+        parser.error("device must be a 16-digit hexadecimal DevEUI")
+    if not 0 <= args.region <= 255 or args.chunksize <= 0 or args.timeout <= 0:
+        parser.error("region must be 0–255 and chunksize and timeout must be positive")
+    if port is None:
+        port = 8883 if broker.scheme == "mqtts" else 1883
 
-  device = args.device
-  username = url_parsed.username
+    try:
+        with open(args.image, "rb") as image:
+            client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+            update = FirmwareUpdate(client, application_id, args.device.lower(), image, args)
+            if not 0 < update.image_size <= 0x1000000:
+                parser.error("firmware size must be between 1 byte and 16 MiB")
+            if not 0 <= args.offset <= update.image_size:
+                parser.error("offset must be within the firmware image")
+            if broker.username is not None:
+                password = unquote(broker.password) if broker.password is not None else None
+                client.username_pw_set(unquote(broker.username), password)
+            if broker.scheme == "mqtts":
+                client.tls_set(ca_certs=args.cafile)
 
-  iotown_netloc = url_parsed.hostname
+            client.on_connect = update.on_connect
+            client.on_subscribe = update.on_subscribe
+            client.on_message = update.on_message
+            try:
+                result = client.connect(broker.hostname, port)
+                while result == mqtt.MQTT_ERR_SUCCESS and not update.complete:
+                    result = client.loop(timeout=1.0)
+                    if result == mqtt.MQTT_ERR_SUCCESS and not update.complete:
+                        update.check_timeout()
+                if not update.complete:
+                    raise UpdateError(f"MQTT connection failed: {mqtt.error_string(result)}", 3)
+            finally:
+                client.disconnect()
+    except UpdateError as exc:
+        print(exc, file=sys.stderr)
+        return exc.exit_code
+    except (OSError, ValueError, OverflowError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
 
-  client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-  client.on_connect = on_connect
-  client.on_message = on_message
-
-  client.username_pw_set(username, token)
-  client.tls_set(cert_reqs=ssl.CERT_NONE)
-  client.tls_insecure_set(True)
-  client.connect(url_parsed.hostname, 8883 if url_parsed.port is None else url_parsed.port)
-
-  global http_url
-  http_url = url_parsed._replace(scheme='https', netloc=iotown_netloc).geturl()
-  success, result = pyiotown.get.node(http_url, token, device, group_id=args.group, verify=False)
-
-  if not success:
-    print(f"Getting information of the device '{device}' failed: {result}", file=sys.stderr)
-    return 1
-
-  client.subscribe([(f"iotown/rx/{args.group}/device/{device}/ack", 2),
-                    (f"iotown/rx/{args.group}/device/{device}/boot", 2),
-                    (f"iotown/rx/{args.group}/device/{device}/data", 2)])
-
-  global event_loop
-  event_loop = asyncio.new_event_loop()
-
-  seq = random.randrange(0, 256)
-
-  key = f"{args.group}:{device}"
-  state[key] = {
-    'token': token,
-    'seq': seq,
-    'session': 0 if args.region is None else int(args.region),
-    'image': args.image[0],
-    'f_cnt': None,
-    'chunk_size': 240 if args.chunksize is None else int(args.chunksize),
-    'last_message': None
-  }
-
-  offset = 0
-  try:
-    offset = int(args.offset)
-  except:
-    pass
-
-  if offset == 0:
-    request_delete_data(args.group, device)
-  else:
-    state[key]['image'].seek(offset)
-    request_send_data(args.group, device, state[key]['chunk_size'])
-    
-  def event_loop_thread(client):
-    event_loop.run_forever()
-  threading.Thread(target=event_loop_thread, args=[client], daemon=True).start()
-  
-  client.loop_forever()
 
 if __name__ == "__main__":
-  main()
+    raise SystemExit(main())

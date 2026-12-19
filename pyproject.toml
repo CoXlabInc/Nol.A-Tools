@@ -18,7 +18,9 @@ classifiers = [
 ]
 dependencies = [
     "GitPython",
-    "argparse"
+    "argparse",
+    "pyserial",
+    "paho-mqtt>=2",
 ]
 
 [project.urls]

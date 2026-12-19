@@ -2,13 +2,19 @@ import sys
 import serial
 import binascii
 import argparse
-from pbr.version import VersionInfo
 import json
 import getpass
 import base64
 import time
-import math
 import hashlib
+
+if __package__:
+    from . import __version__
+else:
+    try:
+        from _version import version as __version__
+    except ImportError:
+        __version__ = "dev"
 
 def receiveMessage():
     if format != 'bootloader':
@@ -71,7 +77,7 @@ def sendMessage(data, waitTime):
         ser.flush()
         r = ser.read(1)
         if len(r) > 0 and r[0] == 0x00:  #ack
-            return receiveMessage(ser)
+            return receiveMessage()
         else:
             print(f"No ack: {r}", file=sys.stderr)
             return None
@@ -88,9 +94,10 @@ def sendMessage(data, waitTime):
             if len(r) > 0:
                 try:
                     message = json.loads(r)
-                    break
-                except:
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     continue
+                if isinstance(message, dict):
+                    break
             else:
                 return None
 
@@ -211,8 +218,9 @@ def sendReset(eui=None, name=None):
         if eui is not None:
             msg = f'set deveui {eui.hex()}\r\n'
             resp = sendMessage(msg, 3)
-            if resp is None or resp.get('result') != 'OK':
-                print(f"  Setting with the New EUI-64 failed ({resp.get('result')})", file=sys.stderr)
+            result = resp.get('result') if resp is not None else 'no response'
+            if result != 'OK':
+                print(f"  Setting with the New EUI-64 failed ({result})", file=sys.stderr)
                 return False
 
         if name is None:
@@ -220,32 +228,51 @@ def sendReset(eui=None, name=None):
         else:
             msg = f"fwupdate {name}\r\n"
         resp = sendMessage(msg, 20)
-        if resp is None or resp.get('result') != 'OK':
-            print(f"  Invoking reboot failed ({resp.get('result')})", file=sys.stderr)
+        result = resp.get('result') if resp is not None else 'no response'
+        if result != 'OK':
+            print(f"  Invoking reboot failed ({result})", file=sys.stderr)
             return False
         return True
     return False
 
 def main():
-    parser = argparse.ArgumentParser(description=f"Nol.ja flasher for boards supported by Nol.A version {VersionInfo('nola_tools').release_string()}")
+    parser = argparse.ArgumentParser(description=f"Nol.ja flasher for boards supported by Nol.A version {__version__}")
     parser.add_argument('serial', nargs='?', help='A serial port connected with the board to be flashed (e.g., /dev/ttyUSB0, COM3, ...)')
-    parser.add_argument('--flash', type=argparse.FileType('rb'), nargs=1, help='A binary file to flash (e.g., output.bin, ./build/test.bin, C:\Temp\hello.bin)', metavar='file')
+    parser.add_argument('--flash', nargs=1, help=r'A binary file to flash (e.g., output.bin, ./build/test.bin, C:\Temp\hello.bin)', metavar='file')
     parser.add_argument('--region', nargs=1, help='A region name where the file is flashed on (e.g., main, bootloader, model, ...)', metavar='region')
     parser.add_argument('--eui', nargs=1, help='Set the new EUI-64. The EUI-64 must be a 64-bit hexadecimal string. (e.g., 0011223344556677)', metavar='EUI-64')
     args = parser.parse_args()
 
-    if args.serial == None:
+    if args.serial is None:
         print('* A serial port must be specified.', file=sys.stderr)
         parser.print_help()
         return 1
     
+    new_eui = None
     if args.eui is not None:
-        new_eui = bytearray.fromhex(args.eui[0])
+        try:
+            new_eui = bytes.fromhex(args.eui[0])
+        except ValueError:
+            print('* Invalid EUI-64.', file=sys.stderr)
+            return 1
         if len(new_eui) != 8:
             print('* Invalid EUI-64.', file=sys.stderr)
             return 1
-    else:
-        new_eui = None    
+
+    image = None
+    if args.flash is not None:
+        try:
+            if args.flash[0] == '-':
+                image = sys.stdin.buffer.read()
+            else:
+                with open(args.flash[0], 'rb') as firmware:
+                    image = firmware.read()
+        except OSError as e:
+            print(f'* Cannot read firmware: {e}', file=sys.stderr)
+            return 1
+        if not image:
+            print('* Firmware image is empty.', file=sys.stderr)
+            return 1
 
     global ser
     
@@ -261,10 +288,18 @@ def main():
         parser.print_help()
         return 1
 
+    try:
+        return run_session(image, new_eui, args.region)
+    finally:
+        ser.close()
+
+
+def run_session(image, new_eui, region):
     global format
     global password
     format = 'bootloader'
     password = ''
+    name = None
 
     eui = sendGetEui64()
     if eui == None:
@@ -285,10 +320,11 @@ def main():
     
     print(f"* EUI-64: {eui[0]:02X}-{eui[1]:02X}-{eui[2]:02X}-{eui[3]:02X}-{eui[4]:02X}-{eui[5]:02X}-{eui[6]:02X}-{eui[7]:02X}")
 
-    if args.flash != None:
-        image = args.flash[0].read()
-
+    if image is not None:
         if format == 'bootloader':
+            if len(image) > 0xFFFFFF:
+                print('* Firmware image exceeds the bootloader protocol size limit.', file=sys.stderr)
+                return 1
             blocksize = 256
             print('* Mass erasing...')
             if sendMassErase() == False:
@@ -300,8 +336,8 @@ def main():
             num_fail = 0
             num_continuous_success = 0
             
-            if args.region is not None:
-                name = args.region[0]
+            if region is not None:
+                name = region[0]
             else:
                 print(f"* The region name must be specified by using the '--region' option for the target.")
                 return 1
@@ -313,20 +349,19 @@ def main():
             md5 = hashlib.md5()
 
         addr = 0
-        printed = 0
-
-        time_start = time.time()
+        time_start = time.monotonic()
 
         while addr < len(image):
             block = image[addr : min(addr+blocksize, len(image))]
 
-            try:
-                time_now = time.time()
-                p = f'\r* Flashing: {addr * 100. / len(image):.2f} %% ({addr} / {len(image)}, {addr / (time_now - time_start):.02f} bps, block size: {blocksize}, thr:{int(math.pow(2, num_fail))}, #s:{num_continuous_success})'
-                printed = len(p) - 1
-                print(p, end='', flush=True)
-            except:
-                printed = 0
+            elapsed = time.monotonic() - time_start
+            speed = addr / elapsed if elapsed > 0 else 0
+            progress = f'\r* Flashing: {addr * 100. / len(image):.2f} % ({addr} / {len(image)}, {speed:.2f} B/s, block size: {blocksize}'
+            if format == 'json':
+                retry_threshold = 2 ** num_fail
+                progress += f', thr:{retry_threshold}, #s:{num_continuous_success}'
+            progress += ')'
+            print(progress, end='', flush=True)
 
             if sendDataBlock(addr, block, name) == False:
                 if format == 'json':
@@ -342,22 +377,22 @@ def main():
                 if format == 'json':
                     md5.update(block)
                     num_continuous_success += 1
-                    if math.pow(2, num_fail) < num_continuous_success:
+                    if retry_threshold < num_continuous_success:
                         blocksize += 1
 
             addr += len(block)
 
-            print(end='\r')
-            while printed > 0:
-                print(' ', end='')
-                printed -= 1
+            print('\r' + ' ' * (len(progress) - 1), end='\r')
 
-        print(f'\n  Flashing done ({time_now - time_start} seconds)')
+        print(f'\n  Flashing done ({time.monotonic() - time_start:.2f} seconds)')
 
         if format == 'bootloader':
             devCrc = sendCRCCheck(0, len(image))
             myCrc = binascii.crc_hqx(image, 0xFFFF)
 
+            if devCrc is None:
+                print('* No valid device CRC response.', file=sys.stderr)
+                return 5
             if myCrc != devCrc:
                 print('* Integrity check failed.', file=sys.stderr)
                 print('  CRC:0x%04x expected, but 0x%04x' % (myCrc, devCrc), file=sys.stderr)
@@ -374,7 +409,7 @@ def main():
 
             print('* Integrity check passed.')
 
-    if args.flash != None or new_eui is not None:
+    if image is not None or new_eui is not None:
         if new_eui == None:
             print('* Resetting...')
         else:
@@ -386,10 +421,9 @@ def main():
             print('  Reset error', file=sys.stderr)
             return 6
             
-    ser.close()
     return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
 

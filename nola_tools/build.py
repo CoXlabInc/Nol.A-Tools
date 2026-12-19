@@ -7,9 +7,9 @@ import subprocess
 import platform
 import time
 import locale
-from pbr.version import VersionInfo
 from queue import Queue, Empty
 from threading import Thread
+from . import __version__
 from .repo import get_current_version
 from .utils import config_file
 
@@ -206,7 +206,7 @@ def build(config, board=None, interface=None):
     env['BOARD'] = project['board']
     if interface is not None:
         env['PORT'] = str(interface)
-    env['NOLA_CLI'] = VersionInfo('nola_tools').release_string()
+    env['NOLA_CLI'] = __version__
 
     paths = config.get('path')
     if type(paths) is dict:

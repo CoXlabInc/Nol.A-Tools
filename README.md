@@ -7,6 +7,7 @@ The Nol.A-SDK is a software development kit for IoT device firmware development.
   * [Prerequisites](#prerequisites)
   * [Install command](#install-command)
   * [Update command](#update-command)
+- [Release versions](#release-versions)
 - [Usage](#usage)
   * [Login](#login)
   * [Print information](#print-information)
@@ -15,6 +16,7 @@ The Nol.A-SDK is a software development kit for IoT device firmware development.
   * [Flash](#flash)
     + [J-Link](#j-link)
     + [ST-Link](#st-link)
+  * [Over-the-air firmware update](#over-the-air-firmware-update)
   * [SDK Version](#sdk-version)
     + [Checkout](#checkout)
     + [Update](#update)
@@ -39,6 +41,12 @@ python3 -m pip install nola_tools
 ```
 python3 -m pip install nola_tools --upgrade
 ```
+
+## Release versions
+
+Releases use `YY.M.INDEX`, with a two-digit year, the calendar month, and a zero-based index that resets each month. For example, `26.12.0` is the first release of December 2026.
+
+Append `-rcN` to a Git tag for a release candidate. The tag `26.12.0-rc0` builds the Python package version `26.12.0rc0`. Pushing either a release or a release candidate tag starts the PyPI workflow.
 
 ## Usage
 
@@ -134,6 +142,16 @@ nola flash=stlink:/dev/cu.usbmodem0000
 ```
 nola flash=stlink:com3
 ```
+
+### Over-the-air firmware update
+
+Use `nalja` with a ChirpStack 4.14 or later MQTT integration configured for JSON and the default topics. The target device must support the Nol.A firmware update protocol on LoRaWAN FPort 67.
+
+```sh
+nalja 'mqtts://user:password@broker.example' APPLICATION_UUID DEV_EUI firmware.bin
+```
+
+Use the ChirpStack application UUID and the device's 16-digit hexadecimal DevEUI. If the broker uses a private CA, pass `--cafile ca.pem`. Use `--offset` to resume from a known byte offset or `--timeout` to allow more time for a device with a long uplink interval.
 
 ### SDK Version
 
